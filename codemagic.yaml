@@ -1,0 +1,70 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Xianyu iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      node: 24
+      xcode: 27.2
+    cache:
+      cache_paths:
+        - node_modules
+    scripts:
+      - name: Install npm dependencies
+        script: |
+          npm ci --no-audit --no-fund
+
+      - name: Build web bundle (Vite)
+        script: |
+          npm run build
+
+      - name: Sync Capacitor iOS native project
+        script: |
+          npx cap sync ios
+
+      - name: Check Xcode environment and schemes
+        script: |
+          xcodebuild -version
+          xcodebuild -project ios/App/App.xcodeproj -list
+
+      - name: Build unsigned Release for real iPhone (arm64)
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$CM_BUILD_DIR/build/xcodebuild.log"
+
+      - name: Package unsigned IPA and verify
+        script: |
+          set -euo pipefail
+          APP_PATH="$CM_BUILD_DIR/build/DerivedData/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: App.app not found at $APP_PATH"
+            exit 1
+          fi
+          echo "=== Binary architecture ==="
+          file "$APP_PATH/App"
+          rm -rf "$CM_BUILD_DIR/build/ipa"
+          mkdir -p "$CM_BUILD_DIR/build/ipa/Payload"
+          cp -R "$APP_PATH" "$CM_BUILD_DIR/build/ipa/Payload/"
+          rm -rf "$CM_BUILD_DIR/build/ipa/Payload/App.app/_CodeSignature"
+          rm -f "$CM_BUILD_DIR/build/ipa/Payload/App.app/embedded.mobileprovision"
+          (cd "$CM_BUILD_DIR/build/ipa" && /usr/bin/zip -qry "XianyuWorkbench-unsigned.ipa" Payload)
+          echo "=== Codesign status (expect 'not signed at all') ==="
+          codesign -dvvv "$CM_BUILD_DIR/build/ipa/Payload/App.app" 2>&1 || true
+          ls -lh "$CM_BUILD_DIR/build/ipa/XianyuWorkbench-unsigned.ipa"
+
+    artifacts:
+      - build/ipa/*.ipa
