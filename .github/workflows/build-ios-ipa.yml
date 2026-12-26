@@ -1,0 +1,113 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-unsigned-build
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-ipa:
+    name: macOS Xcode Build Unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Check Xcode 27 toolchain
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          swift --version
+
+      - name: Install npm dependencies (ci)
+        run: npm ci
+
+      - name: Build H5 bundle with Vite
+        run: npm run build
+
+      - name: Sync Capacitor iOS native project (SPM)
+        run: npx cap sync ios
+
+      - name: List Xcode schemes and targets
+        run: xcodebuild -project ios/App/App.xcodeproj -list
+
+      - name: Resolve Swift Package Manager dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+
+      - name: Build Release for real iPhone (unsigned arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee "$PWD/build/xcodebuild-build.log"
+
+      - name: Package Payload into unsigned .ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::App.app not found at $APP_PATH"
+            ls -la build/DerivedData/Build/Products || true
+            exit 1
+          fi
+          echo "--- Built binary architecture check ---"
+          file "$APP_PATH/App"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          rm -rf "build/ipa/Payload/App.app/_CodeSignature"
+          rm -f "build/ipa/Payload/App.app/embedded.mobileprovision"
+          (cd build/ipa && /usr/bin/zip -qry "XianyuWorkbench-unsigned.ipa" Payload)
+          cp "build/ipa/XianyuWorkbench-unsigned.ipa" "$GITHUB_WORKSPACE/XianyuWorkbench-unsigned.ipa"
+          ls -lh "$GITHUB_WORKSPACE/XianyuWorkbench-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: XianyuWorkbench-iOS-unsigned
+          path: XianyuWorkbench-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish IPA to GitHub Release (when tag v* is pushed)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" XianyuWorkbench-unsigned.ipa \
+            --title "闲鱼工作台 iOS 未签名包 ${GITHUB_REF_NAME}" \
+            --notes "通过 GitHub Actions macOS Xcode 27 编译的未签名 IPA，请使用爱思助手或 Sideloadly 自签后安装到 iPhone。" \
+          || gh release upload "${GITHUB_REF_NAME}" XianyuWorkbench-unsigned.ipa --clobber
